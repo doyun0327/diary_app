@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:webview_flutter/webview_flutter.dart';
 
 import 'apple_auth_native.dart';
@@ -63,6 +64,17 @@ Future<void> handleDiaryNativeMessage(JavaScriptMessage message) async {
     final type = data['type'] as String? ?? 'share';
     debugPrint('[DiaryNative] type=$type');
 
+    // WebView 는 target=_blank 링크를 열지 못함 → 약관·개인정보·계정 삭제 페이지를 Safari/브라우저로
+    if (type == 'openUrl') {
+      final uri = Uri.tryParse((data['url'] as String?)?.trim() ?? '');
+      if (uri == null || uri.scheme != 'https') {
+        debugPrint('[openUrl] rejected url=${data['url']}');
+        return;
+      }
+      final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
+      if (!ok) debugPrint('[openUrl] launch failed url=$uri');
+      return;
+    }
     if (type == 'googleSignIn') {
       enqueueNativeGoogleSignIn();
       return;
@@ -174,6 +186,10 @@ Future<void> handleDiaryNativeMessage(JavaScriptMessage message) async {
           );
         } catch (_) {}
       }
+      return;
+    }
+    if (type == 'aiPackReconcile') {
+      await SubscriptionService.instance.reconcileAiPacks();
       return;
     }
     if (type == 'tipProducts') {

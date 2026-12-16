@@ -152,12 +152,16 @@ class WebViewHost {
     bool cancelled = false,
     String? productId,
     String? error,
+    String? transactionId,
+    bool pendingReconcile = false,
   }) async {
     final payload = jsonEncode({
       'ok': ok,
       'cancelled': cancelled,
       'productId': productId,
       'error': error,
+      'transactionId': transactionId,
+      'pendingReconcile': pendingReconcile,
     });
     Future<void> send() => runJs('''
       window.__DIARY_FLUTTER__ = true;
@@ -170,6 +174,18 @@ class WebViewHost {
     // 결제 UI 직후 WebView가 잠깐 준비 안 된 경우 대비
     await Future<void>.delayed(const Duration(milliseconds: 400));
     await send();
+  }
+
+  /// 지급 확인이 필요한 AI 팩 거래 목록 (웹 대기열이 서버에 지급, 서버가 중복 차단)
+  Future<void> dispatchAiPackTransactions(
+    List<Map<String, String>> transactions,
+  ) async {
+    final payload = jsonEncode({'transactions': transactions});
+    await runJs('''
+      window.__DIARY_FLUTTER__ = true;
+      window.__DIARY_PENDING_AI_PACK_TX__ = $payload;
+      window.dispatchEvent(new CustomEvent('diary-ai-pack-transactions', { detail: $payload }));
+    ''');
   }
 
   Future<void> dispatchTipProducts({

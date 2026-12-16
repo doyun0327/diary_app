@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:purchases_flutter/purchases_flutter.dart';
 
 import 'subscription_config.dart';
@@ -15,9 +16,16 @@ class SubscriptionService {
   var _configured = false;
   final ValueNotifier<bool> activeNotifier = ValueNotifier(false);
 
+  /// 이 설치에서 새 지급 흐름(거래 ID)이 시작된 시각.
+  /// 이전 결제는 예전 방식으로 이미 지급됐으므로 재확인 대상에서 뺀다 (중복 지급 방지).
+  DateTime? _aiPackReconcileSince;
+  static const _aiPackSinceFileName = 'ai_pack_reconcile_since.txt';
+
   Future<void> init() async {
     if (_configured) return;
     if (kIsWeb) return;
+    // 결제보다 먼저 기준 시각을 확정해 둔다 (아이폰 전용 기능)
+    if (Platform.isIOS) await _loadAiPackReconcileSince();
 
     final testKey = SubscriptionConfig.testStoreApiKey.trim();
     final useTestStore =
@@ -54,6 +62,8 @@ class SubscriptionService {
 
     Purchases.addCustomerInfoUpdateListener((info) {
       unawaited(_pushStatus(info));
+      // 승인 대기(구입 요청)·중단된 결제가 나중에 완료된 경우에도 티켓 지급 (아이폰 전용)
+      if (Platform.isIOS) unawaited(_dispatchAiPackTransactions(info));
     });
 
     try {
@@ -297,6 +307,97 @@ class SubscriptionService {
     await WebViewHost.instance.dispatchTipProducts(products: ordered);
   }
 
+  Future<DateTime> _loadAiPackReconcileSince() async {
+    final cached = _aiPackReconcileSince;
+    if (cached != null) return cached;
+    final now = DateTime.now().toUtc();
+    try {
+      final dir = await getApplicationSupportDirectory();
+      final file = File('${dir.path}/$_aiPackSinceFileName');
+      if (await file.exists()) {
+        final saved = DateTime.tryParse((await file.readAsString()).trim());
+        if (saved != null) return _aiPackReconcileSince = saved.toUtc();
+      }
+      await file.create(recursive: true);
+      await file.writeAsString(now.toIso8601String());
+    } catch (e, st) {
+      debugPrint('[iap] reconcile-since load failed: $e\n$st');
+    }
+    return _aiPackReconcileSince = now;
+  }
+
+  /// RevenueCat 기준 AI 팩 거래 (기준 시각 이후만)
+  Future<List<Map<String, String>>> _aiPackTransactions(CustomerInfo info) async {
+    final since = await _loadAiPackReconcileSince();
+    final out = <Map<String, String>>[];
+    for (final tx in info.nonSubscriptionTransactions) {
+      if (!SubscriptionConfig.isAiPackProduct(tx.productIdentifier)) continue;
+      if (tx.transactionIdentifier.trim().isEmpty) continue;
+      final at = DateTime.tryParse(tx.purchaseDate)?.toUtc();
+      if (at == null || at.isBefore(since)) continue;
+      out.add({
+        'transactionId': tx.transactionIdentifier,
+        'productId': tx.productIdentifier,
+        'purchaseDate': tx.purchaseDate,
+      });
+    }
+    return out;
+  }
+
+  Future<void> _dispatchAiPackTransactions(CustomerInfo info) async {
+    try {
+      final list = await _aiPackTransactions(info);
+      if (list.isEmpty) return;
+      await WebViewHost.instance.dispatchAiPackTransactions(list);
+    } catch (e, st) {
+      debugPrint('[iap] dispatch ai-pack transactions failed: $e\n$st');
+    }
+  }
+
+  /// 웹이 준비되면 요청: 지급이 안 됐을 수 있는 AI 팩 거래를 다시 알려 줌.
+  /// 서버가 거래 ID로 중복을 막으므로 여러 번 보내도 안전하다.
+  Future<void> reconcileAiPacks() async {
+    // 갤럭시는 기존 배포 동작 유지
+    if (!_configured || !Platform.isIOS) return;
+    try {
+      final info = await Purchases.getCustomerInfo();
+      await _dispatchAiPackTransactions(info);
+    } catch (e, st) {
+      debugPrint('[iap] reconcileAiPacks failed: $e\n$st');
+    }
+  }
+
+  Set<String> _txIdsFor(CustomerInfo info, String productId) {
+    return info.nonSubscriptionTransactions
+        .where((tx) => _consumableMatches(productId, storeId: tx.productIdentifier))
+        .map((tx) => tx.transactionIdentifier)
+        .where((id) => id.trim().isNotEmpty)
+        .toSet();
+  }
+
+  /// 결제 직후 새로 생긴 RevenueCat 거래 ID (동기화가 늦으면 몇 번 다시 읽음)
+  Future<String?> _newTransactionId(
+    String productId,
+    Set<String> before,
+    CustomerInfo? afterInfo,
+  ) async {
+    var info = afterInfo;
+    for (var attempt = 0; attempt < 4; attempt++) {
+      if (info != null) {
+        final fresh = _txIdsFor(info, productId).difference(before);
+        if (fresh.isNotEmpty) return fresh.first;
+      }
+      await Future<void>.delayed(Duration(milliseconds: 700 * (attempt + 1)));
+      try {
+        await Purchases.invalidateCustomerInfoCache();
+        info = await Purchases.getCustomerInfo();
+      } catch (_) {
+        info = null;
+      }
+    }
+    return null;
+  }
+
   /// 츄르·AI 팩 등 소모성 상품 구매 (웹 tipPurchase 채널)
   /// 이미 WebView에 결과를 보냈으면 true.
   Future<bool> purchaseTip(String productId) async {
@@ -405,23 +506,43 @@ class SubscriptionService {
       return true;
     }
 
+    // 거래 ID·재확인은 아이폰 전용 (갤럭시는 기존 배포 동작 유지)
+    final isAiPack =
+        Platform.isIOS && SubscriptionConfig.isAiPackProduct(productId);
+    var beforeTx = <String>{};
+    if (isAiPack) {
+      try {
+        beforeTx = _txIdsFor(await Purchases.getCustomerInfo(), productId);
+      } catch (_) {}
+    }
+
     try {
+      PurchaseResult result;
       if (tipPackage != null) {
         debugPrint(
           '[iap] purchase via package ${tipPackage.identifier} '
           '→ ${tipPackage.storeProduct.identifier}',
         );
-        await Purchases.purchase(PurchaseParams.package(tipPackage));
+        result = await Purchases.purchase(PurchaseParams.package(tipPackage));
       } else {
         debugPrint(
           '[iap] purchase via storeProduct ${storeProduct!.identifier}',
         );
-        await Purchases.purchase(PurchaseParams.storeProduct(storeProduct));
+        result = await Purchases.purchase(PurchaseParams.storeProduct(storeProduct));
       }
       print('[iap] purchase ok product=$productId');
+      String? transactionId;
+      if (isAiPack) {
+        transactionId =
+            await _newTransactionId(productId, beforeTx, result.customerInfo);
+        debugPrint('[iap] ai-pack transactionId=$transactionId');
+      }
       await WebViewHost.instance.dispatchTipPurchaseComplete(
         ok: true,
         productId: productId,
+        transactionId: transactionId,
+        // 거래 ID를 아직 못 찾음 → 웹은 바로 지급하지 않고 재확인(reconcile)으로 지급
+        pendingReconcile: isAiPack && transactionId == null,
       );
       return true;
     } catch (e, st) {

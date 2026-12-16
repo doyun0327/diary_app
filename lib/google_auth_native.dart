@@ -13,30 +13,41 @@ void enqueueNativeGoogleSignIn() {
 const kGoogleWebClientId =
     '511504695762-a5ldsnm5evd835k4vkdo02peon5c2b3j.apps.googleusercontent.com';
 
-final GoogleSignIn googleSignIn = GoogleSignIn(
-  scopes: const ['email', 'profile'],
-  serverClientId: kGoogleWebClientId,
-);
+const _kGoogleScopes = ['email', 'profile'];
+
+/// google_sign_in 7.x: 싱글턴 + initialize() 는 앱 실행 중 1회만.
+/// (6.x 의 iOS 플러그인은 UIScene 미지원이라 iPad 에서 계정창이 안 뜨던 문제로 7.x 사용)
+GoogleSignIn get googleSignIn => GoogleSignIn.instance;
+Future<void>? _initFuture;
+
+Future<void> _ensureGoogleSignInInitialized() {
+  return _initFuture ??= googleSignIn
+      .initialize(serverClientId: kGoogleWebClientId)
+      .catchError((Object e) {
+    // 실패 시 다음 시도에서 다시 초기화
+    _initFuture = null;
+    throw e;
+  });
+}
 
 String friendlyGoogleError(Object e) {
+  if (e is GoogleSignInException) {
+    switch (e.code) {
+      case GoogleSignInExceptionCode.canceled:
+        return 'cancelled';
+      case GoogleSignInExceptionCode.clientConfigurationError:
+        return 'developer_error:client_config';
+      case GoogleSignInExceptionCode.providerConfigurationError:
+        return 'developer_error:provider_config';
+      case GoogleSignInExceptionCode.uiUnavailable:
+        return 'developer_error:ui_unavailable';
+      default:
+        final text = e.description ?? e.toString();
+        if (text.toLowerCase().contains('network')) return 'network';
+        return text;
+    }
+  }
   final text = e.toString();
-  if (text.contains('ApiException: 10') || text.contains('DEVELOPER_ERROR')) {
-    return 'developer_error:10';
-  }
-  if (text.contains('ApiException: 7') || text.contains('NETWORK_ERROR')) {
-    return 'network';
-  }
-  if (text.contains('ApiException: 12501') ||
-      text.contains('SIGN_IN_CANCELLED')) {
-    return 'cancelled';
-  }
-  // 12500: 동의화면/브랜딩/OAuth 구성 미완료에서도 자주 발생
-  if (text.contains('ApiException: 12500')) {
-    return 'developer_error:12500';
-  }
-  if (text.contains('sign_in_failed')) {
-    return 'developer_error:sign_in_failed';
-  }
   if (text.contains('TimeoutException')) {
     return 'timeout';
   }
@@ -56,19 +67,26 @@ String googleErrorDebugDump(Object e) {
 /// 성공 시 idToken, 취소 시 null. 실패는 throw.
 Future<String?> obtainGoogleIdToken() async {
   debugPrint('[google] native sign-in start');
-  // 이전 실패 세션이 남아 있으면 12500이 반복될 수 있어 정리
+  await _ensureGoogleSignInInitialized();
+  // 이전 실패 세션이 남아 있으면 같은 오류가 반복될 수 있어 정리
   try {
     await googleSignIn.signOut();
   } catch (_) {}
-  final account = await googleSignIn.signIn().timeout(
-    const Duration(seconds: 40),
-  );
-  if (account == null) {
-    debugPrint('[google] cancelled / null account');
-    return null;
+
+  final GoogleSignInAccount account;
+  try {
+    account = await googleSignIn
+        .authenticate(scopeHint: _kGoogleScopes)
+        .timeout(const Duration(seconds: 40));
+  } on GoogleSignInException catch (e) {
+    if (e.code == GoogleSignInExceptionCode.canceled) {
+      debugPrint('[google] cancelled');
+      return null;
+    }
+    rethrow;
   }
-  final auth = await account.authentication;
-  final idToken = auth.idToken;
+
+  final idToken = account.authentication.idToken;
   if (idToken == null || idToken.isEmpty) {
     debugPrint('[google] missing idToken (check Web client id / SHA-1)');
     throw StateError('no_id_token');
@@ -79,6 +97,7 @@ Future<String?> obtainGoogleIdToken() async {
 
 Future<void> nativeGoogleSignOut() async {
   try {
+    await _ensureGoogleSignInInitialized();
     await googleSignIn.signOut();
   } catch (e) {
     debugPrint('native Google sign-out failed: $e');
